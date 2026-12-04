@@ -6353,8 +6353,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         private void showResendCodeView(boolean show) {
             AndroidUtilities.updateViewVisibilityAnimated(resendCodeView, show);
             AndroidUtilities.updateViewVisibilityAnimated(cantAccessEmailFrameLayout, !show && activityMode != MODE_CHANGE_LOGIN_EMAIL && !isSetup);
-
-            }
         }
 
         @Override

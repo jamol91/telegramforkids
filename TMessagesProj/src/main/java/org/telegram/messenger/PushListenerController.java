@@ -1770,5 +1770,4 @@ public class PushListenerController {
         countDownLatch.countDown();
     }
 
-    @Keep
 }
