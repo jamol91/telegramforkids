@@ -21,9 +21,26 @@ Telegram API manuals: https://core.telegram.org/api
 
 MTproto protocol manuals: https://core.telegram.org/mtproto
 
-### Compilation Guide
+### Production APK on GitHub Actions
 
-You will require Android Studio 2025.1.4, Android NDK 27.2.12479018 and Android SDK 36.
+In **Settings → Secrets and variables → Actions**, configure these repository secrets.
+
+| Secret | Value |
+| --- | --- |
+| `TELEGRAM_API_ID` | Your application's Telegram API ID, a positive 32-bit integer |
+| `TELEGRAM_API_HASH` | The corresponding 32-character hexadecimal hash, with at least one nonzero character |
+| `ANDROID_KEYSTORE_BASE64` | Base64 of the complete OpenSSL-generated PKCS12 file, without line wrapping |
+| `ANDROID_KEYSTORE_PASSWORD` | The shared PKCS12 store and private key entry password |
+
+The keystore must contain a 4096-bit RSA private key and its valid X.509 certificate under the alias `telegramforkids`. Keep a secure backup of the same keystore and password for future updates. Android requires the same signing identity for an in-place update, so existing installs signed with the upstream test key require an uninstall before installing the production APK. Uninstalling removes local app data.
+
+Open **Actions → Build Telegram for Kids APK → Run workflow** and select the branch containing the production workflow. Java 17 validates the keystore before compilation. The workflow builds only the standalone `arm64-v8a` variant, checks the APK signature against the certificate from the supplied keystore, and checks the application ID, upstream version and native libraries. Download the `telegramforkids` artifact from a successful run. It contains `telegramforkids.apk`.
+
+Keep secret values out of source control and logs. The signing key and password stay on the runner and the temporary keystore is removed after compilation or failure. The Telegram API ID and hash are compiled into the app and are extractable from the APK. Telegram validates the credential pair when the app connects. [Obtain Telegram API credentials](https://core.telegram.org/api/obtaining_api_id)
+
+### Local production build
+
+Use Java 17, Android SDK 36, Build Tools 36.0.0, Android NDK 27.2.12479018 and CMake 3.22.1.
 
 1. Clone this repository with its submodules.
 
@@ -34,17 +51,18 @@ You will require Android Studio 2025.1.4, Android NDK 27.2.12479018 and Android 
 
    For an existing checkout, run `git submodule update --init --recursive --depth=1`.
 
-2. Obtain your application's Telegram API credentials and export `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in the shell or build environment. The ID must be a positive 32-bit integer and the hash must be 32 hexadecimal characters. Gradle validates their format before running build tasks. Telegram validates the credential pair when the app connects. [Obtain Telegram API credentials](https://core.telegram.org/api/obtaining_api_id)
+2. Export `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `ANDROID_KEYSTORE_PATH` and `ANDROID_KEYSTORE_PASSWORD` in the build environment. Set `ANDROID_KEYSTORE_PATH` to the absolute path of a readable PKCS12 file kept outside the checkout. Gradle validates the API credential format and requires the permanent signing key for standalone builds.
 
-3. Build the standalone variant from that environment.
+3. Build the standalone ARM64 APK from that environment.
 
    ```bash
-   ./gradlew --no-configuration-cache :TMessagesProj_AppStandalone:assembleAfatStandalone
+   ./gradlew --no-daemon --no-build-cache --no-configuration-cache \
+     -PtelegramArm64Only=true :TMessagesProj_AppStandalone:assembleAfatStandalone
    ```
 
-   For builds run from Android Studio, launch it from the same environment. When running the supplied Docker image, forward the variables with `--env TELEGRAM_API_ID --env TELEGRAM_API_HASH`.
+   The APK is written to `TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/telegramforkids.apk`.
 
-The manual **Build baseline standalone APK** GitHub Actions workflow reads the same variables from repository secrets. Keep their values out of source control and logs. The API credentials are compiled into the app and can be extracted from generated build files and APKs. The build uses the checked-in test signing key.
+For Android Studio builds, launch the IDE from the same environment. For the supplied Docker image, pass the four variables with `--env`, mount the PKCS12 read-only outside the source mount, and set `ANDROID_KEYSTORE_PATH` to the absolute path inside the container.
 
 ### Sign-in and notifications
 

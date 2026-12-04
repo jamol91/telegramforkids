@@ -1,4 +1,4 @@
-name: Build baseline standalone APK
+name: Build Telegram for Kids APK
 
 on:
   workflow_dispatch:
@@ -10,11 +10,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      APK_PATH: TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk
+      APK_PATH: TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/telegramforkids.apk
     steps:
-      - name: Report disk space before checkout
-        run: df -h .
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -25,6 +22,42 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Validate production credentials and signing key
+        id: signing
+        shell: bash
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if ! [[ "$TELEGRAM_API_ID" =~ ^[1-9][0-9]{0,9}$ ]] || (( 10#$TELEGRAM_API_ID > 2147483647 )); then
+            echo 'TELEGRAM_API_ID must be a positive 32-bit integer.' >&2
+            exit 1
+          fi
+          if ! [[ "$TELEGRAM_API_HASH" =~ ^[0-9a-fA-F]{32}$ ]] || [[ "$TELEGRAM_API_HASH" =~ ^0{32}$ ]]; then
+            echo 'TELEGRAM_API_HASH must be a nonzero 32-character hexadecimal hash.' >&2
+            exit 1
+          fi
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEYSTORE_PASSWORD" ]]; then
+            echo 'Set the ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD repository secrets.' >&2
+            exit 1
+          fi
+
+          umask 077
+          signing_dir="$RUNNER_TEMP/telegramforkids-signing"
+          mkdir -- "$signing_dir"
+          trap 'rm -rf -- "$signing_dir"' EXIT
+          export ANDROID_KEYSTORE_PATH="$signing_dir/standalone.p12"
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH" 2>/dev/null; then
+            echo 'ANDROID_KEYSTORE_BASE64 is not valid base64.' >&2
+            exit 1
+          fi
+          unset ANDROID_KEYSTORE_BASE64 TELEGRAM_API_ID TELEGRAM_API_HASH
+          fingerprint=$("$JAVA_HOME/bin/java" buildSrc/src/main/java/org/telegram/signing/StandaloneSigning.java)
+          printf 'cert_sha256=%s\n' "$fingerprint" >> "$GITHUB_OUTPUT"
+          trap - EXIT
 
       - name: Cache Gradle dependencies and wrapper
         uses: actions/cache@v4
@@ -57,28 +90,70 @@ jobs:
             "$sdkmanager" --install "${missing[@]}"
           fi
 
-      - name: Report disk space after dependency provisioning
-        run: df -h . "$ANDROID_HOME"
-
       - name: Build standalone ARM64 APK
-        id: compile
+        shell: bash
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: ./gradlew --no-daemon --no-build-cache --no-configuration-cache -PtelegramArm64Only=true :TMessagesProj_AppStandalone:assembleAfatStandalone
-
-      - name: Report disk space after compilation
-        if: ${{ always() && steps.compile.outcome != 'skipped' }}
-        run: df -h . "$ANDROID_HOME"
-
-      - name: Verify APK signature and ARM64 libraries
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK_PATH"
-          python3 - "$APK_PATH" <<'PY'
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/telegramforkids-signing/standalone.p12"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          ./gradlew --no-daemon --no-build-cache --no-configuration-cache -PtelegramArm64Only=true :TMessagesProj_AppStandalone:assembleAfatStandalone
+
+      - name: Remove temporary signing files
+        if: ${{ always() }}
+        run: rm -rf -- "$RUNNER_TEMP/telegramforkids-signing"
+
+      - name: Verify APK signature, identity, version and ARM64 libraries
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ steps.signing.outputs.cert_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
           import sys
+          from pathlib import Path
           from zipfile import ZipFile
 
-          with ZipFile(sys.argv[1]) as apk:
+          apk_path = os.environ["APK_PATH"]
+          build_tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+          signature = subprocess.run(
+              [build_tools / "apksigner", "verify", "--print-certs", apk_path],
+              capture_output=True, text=True,
+          )
+          if signature.returncode:
+              sys.exit("APK signature verification failed")
+          signers = re.findall(
+              r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]{64})$",
+              signature.stdout, re.MULTILINE | re.IGNORECASE,
+          )
+          if [digest.lower() for digest in signers] != [os.environ["EXPECTED_SIGNER_SHA256"]]:
+              sys.exit("APK must have exactly one signer matching the validated PKCS12 certificate")
+
+          badging = subprocess.run(
+              [build_tools / "aapt2", "dump", "badging", apk_path],
+              capture_output=True, text=True,
+          )
+          if badging.returncode:
+              sys.exit("Could not read the APK manifest")
+          package = re.search(
+              r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'",
+              badging.stdout, re.MULTILINE,
+          )
+          properties = dict(
+              re.findall(r"^(APP_VERSION_CODE|APP_VERSION_NAME)\s*=\s*(\S+)$",
+                         Path("gradle.properties").read_text(), re.MULTILINE)
+          )
+          # Match TelegramBuildAppPlugin's upstream version code rule for the afat flavor.
+          expected_code = str(int(properties["APP_VERSION_CODE"]) * 10 + 9)
+          expected_name = properties["APP_VERSION_NAME"]
+          expected_id = "org.telegramforkids.messenger"
+          if not package or package.groups() != (expected_id, expected_code, expected_name):
+              sys.exit(f"Expected {expected_id} version {expected_name} ({expected_code}) in the APK manifest")
+
+          with ZipFile(apk_path) as apk:
               libraries = [name for name in apk.namelist() if name.startswith("lib/") and name.endswith(".so")]
               required = {"lib/arm64-v8a/libtmessages.49.so", "lib/arm64-v8a/libtwidget.so"}
               if missing := required.difference(libraries):
@@ -92,16 +167,15 @@ jobs:
                           and header.startswith(b"\x7fELF\x02\x01")
                           and header[18:20] == b"\xb7\x00"):
                       sys.exit(f"Unexpected native library: {name}")
-              print(f"Verified {len(libraries)} ARM64 native libraries")
+              print(f"Verified signing certificate and {len(libraries)} ARM64 native libraries "
+                    f"for {expected_id} {expected_name} ({expected_code})")
           PY
 
-      - name: Label baseline test build
-        run: echo '**Baseline test build only.** Uses the repository Telegram API credentials and the checked-in test signing key.' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload baseline test APK
+      - name: Upload verified production APK
         uses: actions/upload-artifact@v4
         with:
-          name: telegramforkids-arm64-baseline-test-only
+          name: telegramforkids
           path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
